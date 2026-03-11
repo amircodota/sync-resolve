@@ -311,30 +311,43 @@ fn query_names<F, T>(name: &str, config: &DnsConfig, mut f: F) -> Result<T, Erro
 where
     F: FnMut(String) -> Result<T, Error>,
 {
-    let use_search =
-        !name.ends_with('.') && name.chars().filter(|&c| c == '.').count() as u32 >= config.n_dots;
-
-    if use_search {
-        let mut err = None;
-
-        for name in with_suffixes(name, &config.search) {
-            match f(name) {
-                Ok(t) => return Ok(t),
-                Err(e) => err = Some(e),
-            }
-        }
-
-        if let Some(e) = err {
-            Err(e)
-        } else {
-            Err(Error::IoError(io::Error::new(
-                io::ErrorKind::Other,
-                "failed to resolve host: name not found",
-            )))
-        }
-    } else {
-        f(name.to_owned())
+    // A trailing dot means the name is fully qualified; use it as-is.
+    if name.ends_with('.') {
+        return f(name.to_owned());
     }
+
+    let dot_count = name.chars().filter(|&c| c == '.').count() as u32;
+
+    // Per resolv.conf(5):
+    // - dots < ndots: try search domains first, then the absolute name
+    // - dots >= ndots: try the absolute name first, then search domains as fallback
+    let names: Vec<String> = if dot_count < config.n_dots {
+        // Search-first: suffixed names, then bare name
+        with_suffixes(name, &config.search)
+    } else {
+        // Absolute-first: bare name, then suffixed names
+        let mut v = vec![name.to_owned()];
+        for s in &config.search {
+            v.push(format!("{}.{}", name, s));
+        }
+        v
+    };
+
+    let mut last_err = None;
+
+    for candidate in names {
+        match f(candidate) {
+            Ok(t) => return Ok(t),
+            Err(e) => last_err = Some(e),
+        }
+    }
+
+    Err(last_err.unwrap_or_else(|| {
+        Error::IoError(io::Error::new(
+            io::ErrorKind::Other,
+            "failed to resolve host: name not found",
+        ))
+    }))
 }
 
 fn with_suffixes(host: &str, suffixes: &[String]) -> Vec<String> {
@@ -380,5 +393,126 @@ impl Iterator for ResolveHost {
 
     fn next(&mut self) -> Option<IpAddr> {
         self.0.next()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::DnsConfig;
+    use crate::socket::Error;
+    use std::net::SocketAddr;
+    use std::time::Duration;
+
+    fn test_config(n_dots: u32, search: Vec<&str>) -> DnsConfig {
+        DnsConfig {
+            name_servers: vec!["127.0.0.1:53".parse::<SocketAddr>().unwrap()],
+            search: search.into_iter().map(String::from).collect(),
+            n_dots,
+            timeout: Duration::from_secs(5),
+            attempts: 1,
+            rotate: false,
+            use_inet6: false,
+        }
+    }
+
+    /// Collect all candidate names that query_names would try,
+    /// by having the callback always fail.
+    fn collect_attempted_names(name: &str, config: &DnsConfig) -> Vec<String> {
+        let attempted = std::cell::RefCell::new(Vec::new());
+        let _: Result<(), _> = query_names(name, config, |candidate| {
+            attempted.borrow_mut().push(candidate);
+            Err(Error::IoError(io::Error::new(
+                io::ErrorKind::Other,
+                "test",
+            )))
+        });
+        attempted.into_inner()
+    }
+
+    #[test]
+    fn trailing_dot_uses_absolute_only() {
+        let config = test_config(1, vec!["example.com"]);
+        let names = collect_attempted_names("host.example.com.", &config);
+        assert_eq!(names, vec!["host.example.com."]);
+    }
+
+    #[test]
+    fn bare_hostname_tries_search_first_then_absolute() {
+        // "webproxy" has 0 dots, ndots=1, so 0 < 1: search first
+        let config = test_config(1, vec!["corp.example.com", "example.com"]);
+        let names = collect_attempted_names("webproxy", &config);
+        assert_eq!(
+            names,
+            vec![
+                "webproxy.corp.example.com",
+                "webproxy.example.com",
+                "webproxy",
+            ]
+        );
+    }
+
+    #[test]
+    fn dotted_name_at_ndots_tries_absolute_first_then_search() {
+        // "some.host" has 1 dot, ndots=1, so 1 >= 1: absolute first
+        let config = test_config(1, vec!["corp.example.com", "example.com"]);
+        let names = collect_attempted_names("some.host", &config);
+        assert_eq!(
+            names,
+            vec![
+                "some.host",
+                "some.host.corp.example.com",
+                "some.host.example.com",
+            ]
+        );
+    }
+
+    #[test]
+    fn dotted_name_above_ndots_tries_absolute_first() {
+        // "a.b.c" has 2 dots, ndots=1, so 2 >= 1: absolute first
+        let config = test_config(1, vec!["example.com"]);
+        let names = collect_attempted_names("a.b.c", &config);
+        assert_eq!(names, vec!["a.b.c", "a.b.c.example.com"]);
+    }
+
+    #[test]
+    fn ndots_zero_always_tries_absolute_first() {
+        let config = test_config(0, vec!["example.com"]);
+        let names = collect_attempted_names("webproxy", &config);
+        assert_eq!(names, vec!["webproxy", "webproxy.example.com"]);
+    }
+
+    #[test]
+    fn ndots_two_single_dot_tries_search_first() {
+        // "some.host" has 1 dot, ndots=2, so 1 < 2: search first
+        let config = test_config(2, vec!["example.com"]);
+        let names = collect_attempted_names("some.host", &config);
+        assert_eq!(
+            names,
+            vec!["some.host.example.com", "some.host"]
+        );
+    }
+
+    #[test]
+    fn empty_search_list_tries_absolute_only() {
+        let config = test_config(1, vec![]);
+        let names = collect_attempted_names("webproxy", &config);
+        assert_eq!(names, vec!["webproxy"]);
+    }
+
+    #[test]
+    fn returns_first_success() {
+        let config = test_config(1, vec!["example.com"]);
+        let result = query_names("webproxy", &config, |candidate| {
+            if candidate == "webproxy.example.com" {
+                Ok(candidate)
+            } else {
+                Err(Error::IoError(io::Error::new(
+                    io::ErrorKind::Other,
+                    "not found",
+                )))
+            }
+        });
+        assert_eq!(result.unwrap(), "webproxy.example.com");
     }
 }
